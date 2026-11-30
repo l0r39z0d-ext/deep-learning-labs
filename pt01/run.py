@@ -1,7 +1,7 @@
 """Работа 1 заочного отделения. Задание: part-time/assignments/01/README.md.
 
 Запуск: python pt01/run.py, для CI python pt01/run.py --fast.
-Артефакт bigram.json пишется в pt01/artifacts/.
+Артефакты bigram.json и bpe.json пишутся в pt01/artifacts/.
 """
 
 import argparse
@@ -44,6 +44,12 @@ DEFAULT_TEMPERATURE: Final = 1.0
 RANDOM_SEED: Final = 42
 BIGRAM_SIZE: Final = 2
 
+FULL_BPE_MERGES: Final = 1500
+FAST_BPE_MERGES: Final = 200
+BPE_MIN_WORD_FREQUENCY: Final = 5
+BPE_EXAMPLE_WORDS: Final = ("наполеон", "сказала", "неудовольствие")
+
+
 class LikelihoodResult(TypedDict):
     sentence: str
     shuffled: str
@@ -69,6 +75,22 @@ class BigramArtifact(TypedDict):
     perplexity: dict[str, float]
     likelihood: LikelihoodResult
     generation: list[GenerationResult]
+
+
+class BpeStats(TypedDict):
+    chars: int
+    words: int
+    tokens_bpe: int
+    tokens_per_word: float
+    compression_vs_chars: float
+
+
+class BpeArtifact(TypedDict):
+    num_merges: int
+    vocab_size: int
+    merges: list[tuple[str, str]]
+    stats: BpeStats
+    examples: dict[str, list[str]]
 
 
 def normalize_text(text: str) -> str:
@@ -253,6 +275,98 @@ def build_bigram_artifact(words: Sequence[str]) -> BigramArtifact:
     }
 
 
+def merge_symbols(symbols: tuple[str, ...], pair: tuple[str, str]) -> tuple[str, ...]:
+    merged: list[str] = []
+    index: int = 0
+    while index < len(symbols):
+        if index + 1 < len(symbols) and (symbols[index], symbols[index + 1]) == pair:
+            merged.append(symbols[index] + symbols[index + 1])
+            index += 2
+        else:
+            merged.append(symbols[index])
+            index += 1
+    return tuple(merged)
+
+
+def train_bpe(word_counts: Counter[str], num_merges: int) -> list[tuple[str, str]]:
+    word_symbols: dict[tuple[str, ...], int] = {
+        (*word, END_OF_WORD): count
+        for word, count in word_counts.items()
+        if count >= BPE_MIN_WORD_FREQUENCY
+    }
+    merges: list[tuple[str, str]] = []
+    for _ in range(num_merges):
+        pair_counts: Counter[tuple[str, str]] = Counter()
+        for symbols, frequency in word_symbols.items():
+            for pair in pairwise(symbols):
+                pair_counts[pair] += frequency
+        if not pair_counts:
+            raise RuntimeError("Новые пары закончились до завершения BPE")
+        best_pair: tuple[str, str] = max(
+            pair_counts, key=lambda pair: pair_counts[pair]
+        )
+        merges.append(best_pair)
+        word_symbols = {
+            merge_symbols(symbols, best_pair): frequency
+            for symbols, frequency in word_symbols.items()
+        }
+    return merges
+
+
+def apply_merges(word: str, ranks: Mapping[tuple[str, str], int]) -> list[str]:
+    symbols: list[str] = [*word, END_OF_WORD]
+    while len(symbols) > 1:
+        ranked_pairs: list[tuple[int, int]] = [
+            (ranks[pair], index)
+            for index, pair in enumerate(pairwise(symbols))
+            if pair in ranks
+        ]
+        if not ranked_pairs:
+            break
+        # Ранг задает порядок обучения, поэтому сначала применяется меньший ранг.
+        _, merge_index = min(ranked_pairs)
+        symbols = (
+            symbols[:merge_index]
+            + [symbols[merge_index] + symbols[merge_index + 1]]
+            + symbols[merge_index + 2 :]
+        )
+    return symbols
+
+
+def build_bpe_artifact(words: Sequence[str], num_merges: int) -> BpeArtifact:
+    word_counts: Counter[str] = Counter(words)
+    merges: list[tuple[str, str]] = train_bpe(word_counts, num_merges)
+    ranks: dict[tuple[str, str], int] = {pair: rank for rank, pair in enumerate(merges)}
+    tokenized_words: dict[str, list[str]] = {
+        word: apply_merges(word, ranks) for word in word_counts
+    }
+    chars: int = sum(len(word) * count for word, count in word_counts.items())
+    tokens_bpe: int = sum(
+        len(tokenized_words[word]) * count for word, count in word_counts.items()
+    )
+    initial_symbols: set[str] = {END_OF_WORD}
+    for word in word_counts:
+        initial_symbols.update(word)
+
+    stats: BpeStats = {
+        "chars": chars,
+        "words": len(words),
+        "tokens_bpe": tokens_bpe,
+        "tokens_per_word": tokens_bpe / len(words),
+        "compression_vs_chars": chars / tokens_bpe,
+    }
+    examples: dict[str, list[str]] = {
+        word: tokenized_words[word] for word in BPE_EXAMPLE_WORDS
+    }
+    return {
+        "num_merges": len(merges),
+        "vocab_size": len(initial_symbols) + len(merges),
+        "merges": merges,
+        "stats": stats,
+        "examples": examples,
+    }
+
+
 def write_json(path: Path, payload: object) -> None:
     _ = path.write_text(
         json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
@@ -271,8 +385,14 @@ def main() -> None:
     write_json(ARTIFACTS / "bigram.json", bigram)
 
     use_fast: bool = cast(bool, args.fast)
+    num_merges: int = FAST_BPE_MERGES if use_fast else FULL_BPE_MERGES
+    bpe: BpeArtifact = build_bpe_artifact(words, num_merges)
+    write_json(ARTIFACTS / "bpe.json", bpe)
+
     elapsed: float = time.perf_counter() - started
     print(f"Слов в корпусе: {len(words):,}")
+    print(f"Слияний BPE: {bpe['num_merges']}")
+    print(f"Токенов BPE на слово: {bpe['stats']['tokens_per_word']:.3f}")
     print(f"Время выполнения: {elapsed:.2f} с")
 
 
