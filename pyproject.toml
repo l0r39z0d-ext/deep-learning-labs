@@ -1,0 +1,10 @@
+[project]
+name = "tgo-course"
+version = "0.1.0"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+    "ipykernel==7.4.0",
+    "jupyter==1.1.1",
+    "numpy==2.4.6",
+    "pytest==9.2.0",
+]
