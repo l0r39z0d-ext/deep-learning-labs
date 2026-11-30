@@ -1,0 +1,12 @@
+{
+  "recommendations": [
+    "ms-python.python",
+    "ms-python.vscode-pylance",
+    "ms-python.debugpy",
+    "ms-toolsai.jupyter",
+    "ms-toolsai.jupyter-renderers",
+    "tamasfe.even-better-toml",
+    "redhat.vscode-yaml",
+    "usernamehw.errorlens"
+  ]
+}

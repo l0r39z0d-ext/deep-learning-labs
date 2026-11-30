@@ -1,0 +1,24 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "uv: sync",
+      "type": "shell",
+      "command": "uv sync --locked",
+      "problemMatcher": []
+    },
+    {
+      "label": "lab01: execute notebook",
+      "type": "shell",
+      "command": "uv run jupyter nbconvert --to notebook --execute --inplace lab01.ipynb --ExecutePreprocessor.timeout=180",
+      "options": {
+        "cwd": "${workspaceFolder}/lab01"
+      },
+      "problemMatcher": [],
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      }
+    }
+  ]
+}
