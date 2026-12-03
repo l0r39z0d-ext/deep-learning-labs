@@ -1,0 +1,18 @@
+{
+  "vocab_size": 1516,
+  "d_model": 128,
+  "n_layers": 4,
+  "n_heads": 4,
+  "d_ff": 512,
+  "context": 128,
+  "n_params": 1199340,
+  "steps": 2000,
+  "batch": 32,
+  "lr": 0.001,
+  "seed": 0,
+  "train_tokens": 753537,
+  "val_tokens": 83461,
+  "bpe_merges": 1500,
+  "train_minutes": 2.460495263899793,
+  "device": "mps"
+}

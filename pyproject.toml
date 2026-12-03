@@ -7,4 +7,5 @@ dependencies = [
     "jupyter==1.1.1",
     "numpy==2.4.6",
     "pytest==9.2.0",
+    "torch==2.15.0",
 ]
