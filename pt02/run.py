@@ -210,6 +210,31 @@ class TinyDecoder(nn.Module):
         return cast(torch.Tensor, self.lm_head(normalized))
 
 
+class BigramLanguageModel:
+    def __init__(self, words: Sequence[str], alpha: float = BIGRAM_ALPHA) -> None:
+        self.alpha: float = alpha
+        self.unigram_counts: Counter[str] = Counter(words)
+        self.context_counts: Counter[str] = Counter(words[:-1])
+        self.bigram_counts: Counter[tuple[str, str]] = Counter(pairwise(words))
+        self.vocab: set[str] = set(self.unigram_counts) | {UNKNOWN}
+        self.vocab_size: int = len(self.vocab)
+
+    def prob(self, left: str, right: str) -> float:
+        left = left if left in self.vocab else UNKNOWN
+        right = right if right in self.vocab else UNKNOWN
+        numerator = self.bigram_counts.get((left, right), 0) + self.alpha
+        denominator = self.context_counts.get(left, 0) + self.alpha * self.vocab_size
+        return numerator / denominator if denominator else 0.0
+
+    def nats(self, words: Sequence[str]) -> tuple[int, float]:
+        total = 0.0
+        count = 0
+        for left, right in pairwise(words):
+            total -= math.log(self.prob(left, right))
+            count += 1
+        return count, total
+
+
 def normalize_text(text: str) -> str:
     return text.lower().replace("\u0451", "е")
 
@@ -289,6 +314,141 @@ def encode_prompt(
     ]
 
 
+@torch.no_grad()
+def generate(
+    model: TinyDecoder,
+    prompt_ids: Sequence[int],
+    max_new_tokens: int,
+    temperature: float = 1.0,
+    top_p: float | None = None,
+    seed: int = SEED,
+) -> list[int]:
+    if temperature < 0:
+        raise ValueError("temperature должна быть неотрицательной")
+    if top_p is not None and not 0.0 < top_p <= 1.0:
+        raise ValueError("top_p должен быть в интервале (0, 1]")
+    was_training = model.training
+    _ = model.eval()
+    ids = list(prompt_ids)
+    generated: list[int] = []
+    sampling_generator = torch.Generator().manual_seed(seed)
+    for _ in range(max_new_tokens):
+        context_ids = ids[-model.context :]
+        inputs = torch.tensor([context_ids], dtype=torch.long, device=DEVICE)
+        logits = cast(torch.Tensor, model(inputs))[0, -1]
+        if temperature == 0:
+            next_id = int(torch.argmax(logits).item())
+        else:
+            logits = logits / temperature
+            if top_p is not None:
+                sorted_logits, sorted_indices = torch.sort(logits, descending=True)
+                sorted_probs = F.softmax(sorted_logits, dim=-1)
+                cumulative = torch.cumsum(sorted_probs, dim=-1)
+                remove = cumulative > top_p
+                # Сдвиг сохраняет первый токен и минимальный набор с суммой >= p.
+                remove[1:] = remove[:-1].clone()
+                remove[0] = False
+                sorted_logits = sorted_logits.masked_fill(remove, float("-inf"))
+                probabilities = F.softmax(sorted_logits, dim=-1)
+                sampled = torch.multinomial(
+                    probabilities.cpu(), 1, generator=sampling_generator
+                ).to(inputs.device)
+                next_id = int(sorted_indices[sampled].item())
+            else:
+                probabilities = F.softmax(logits, dim=-1)
+                next_id = int(
+                    torch.multinomial(
+                        probabilities.cpu(), 1, generator=sampling_generator
+                    ).item()
+                )
+        ids.append(next_id)
+        generated.append(next_id)
+    if was_training:
+        _ = model.train()
+    return generated
+
+
+def make_batch(
+    stream: torch.Tensor,
+    batch_size: int,
+    generator: torch.Generator,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    starts = torch.randint(
+        0,
+        len(stream) - CONTEXT - 1,
+        (batch_size,),
+        generator=generator,
+    )
+    inputs = torch.stack([stream[start : start + CONTEXT] for start in starts])
+    targets = torch.stack([stream[start + 1 : start + CONTEXT + 1] for start in starts])
+    return inputs.to(DEVICE), targets.to(DEVICE)
+
+
+@torch.no_grad()
+def evaluate_loss(
+    model: TinyDecoder, inputs: torch.Tensor, targets: torch.Tensor
+) -> float:
+    was_training = model.training
+    _ = model.eval()
+    logits = cast(torch.Tensor, model(inputs))
+    loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), targets.reshape(-1))
+    if was_training:
+        _ = model.train()
+    return float(loss.item())
+
+
+def fixed_windows(stream: torch.Tensor, seed: int) -> tuple[torch.Tensor, torch.Tensor]:
+    generator = torch.Generator().manual_seed(seed)
+    return make_batch(stream, VAL_WINDOWS, generator)
+
+
+def first_repeat(ids: Sequence[int], n: int = LOOP_NGRAM) -> int | None:
+    seen: set[tuple[int, ...]] = set()
+    for index in range(n, len(ids) + 1):
+        group = tuple(ids[index - n : index])
+        if group in seen:
+            return index - n
+        seen.add(group)
+    return None
+
+
+@torch.no_grad()
+def tiny_nats(model: TinyDecoder, ids: Sequence[int]) -> tuple[int, float]:
+    was_training = model.training
+    _ = model.eval()
+    total = 0.0
+    count = 0
+    for start in range(0, len(ids) - 1, CONTEXT):
+        target_end = min(start + CONTEXT, len(ids) - 1)
+        input_start = max(0, target_end - CONTEXT)
+        inputs_list = ids[input_start:target_end]
+        targets_list = ids[start + 1 : target_end + 1]
+        inputs = torch.tensor([inputs_list], dtype=torch.long, device=DEVICE)
+        targets = torch.tensor(targets_list, dtype=torch.long, device=DEVICE)
+        logits = cast(torch.Tensor, model(inputs))[0, -len(targets_list) :]
+        total += float(F.cross_entropy(logits, targets, reduction="sum").item())
+        count += len(targets_list)
+    if was_training:
+        _ = model.train()
+    return count, total
+
+
+def metrics(count: int, total: float, words: int) -> EvalMetrics:
+    per_word = total / words
+    return {
+        "tokens": count,
+        "nats_total": total,
+        "nats_per_word": per_word,
+        "ppl_per_word": math.exp(per_word),
+    }
+
+
+def write_json(path: Path, payload: object) -> None:
+    _ = path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+
+
 def select_device() -> str:
     if torch.cuda.is_available():
         return "cuda"
@@ -303,22 +463,196 @@ DEVICE: Final = select_device()
 def main() -> None:
     parser = argparse.ArgumentParser()
     _ = parser.add_argument("--fast", action="store_true", help="быстрый режим для CI")
-    _ = parser.add_argument("--bpe", type=Path, default=BPE_PATH, help="путь к bpe.json")
+    _ = parser.add_argument(
+        "--bpe", type=Path, default=BPE_PATH, help="путь к bpe.json"
+    )
     args = parser.parse_args()
+    use_fast: bool = cast(bool, args.fast)
     bpe_path: Path = cast(Path, args.bpe)
     ARTIFACTS.mkdir(parents=True, exist_ok=True)
+
+    steps = FAST_STEPS if use_fast else FULL_STEPS
+    batch_size = FAST_BATCH if use_fast else FULL_BATCH
+    log_interval = FAST_LOG_INTERVAL if use_fast else FULL_LOG_INTERVAL
+    generation_tokens = FAST_GENERATION_TOKENS if use_fast else FULL_GENERATION_TOKENS
+    eval_word_count = FAST_EVAL_WORDS if use_fast else FULL_EVAL_WORDS
+    sample_steps = {0, 50, 100, steps} if use_fast else {0, 100, 500, steps}
+
     manual_seed = cast(Callable[[int], torch.Generator], torch.manual_seed)
     _ = manual_seed(SEED)
     words = load_words()
     train_end = int(len(words) * TRAIN_FRACTION)
     train_words = words[:train_end]
-    ranks, _ = load_bpe(bpe_path)
+    val_words = words[train_end:]
+    ranks, bpe_merges = load_bpe(bpe_path)
     token_to_id, vocabulary, tokenized_words = build_vocabulary(words, ranks)
     train_ids = encode_words(train_words, tokenized_words, token_to_id)
+    val_ids = encode_words(val_words, tokenized_words, token_to_id)
+    train_stream = torch.tensor(train_ids, dtype=torch.long)
+    val_stream = torch.tensor(val_ids, dtype=torch.long)
+
     model = TinyDecoder(len(vocabulary)).to(DEVICE)
-    n_params = sum(parameter.numel() for parameter in model.parameters())
-    print(f"device={DEVICE}, vocab={len(vocabulary)}, params={n_params:,}")
-    print(f"train_tokens={len(train_ids):,}")
+    optimizer = torch.optim.AdamW(model.parameters(), lr=LEARNING_RATE)
+    batch_generator = torch.Generator().manual_seed(SEED)
+    train_val_inputs, train_val_targets = fixed_windows(train_stream, SEED + 1)
+    val_inputs, val_targets = fixed_windows(val_stream, SEED + 2)
+    prompt_ids = encode_prompt(PROMPT, ranks, token_to_id)
+
+    samples: list[Sample] = []
+    curve: list[dict[str, float | int]] = []
+    initial_train_loss = evaluate_loss(model, train_val_inputs, train_val_targets)
+    initial_val_loss = evaluate_loss(model, val_inputs, val_targets)
+    curve.append(
+        {"step": 0, "train_loss": initial_train_loss, "val_loss": initial_val_loss}
+    )
+    initial_sample = generate(
+        model,
+        prompt_ids,
+        SAMPLE_NEW_TOKENS,
+        temperature=SAMPLE_TEMPERATURE,
+        seed=SEED,
+    )
+    samples.append(
+        {
+            "step": 0,
+            "text": decode_tokens([*prompt_ids, *initial_sample], vocabulary),
+        }
+    )
+
+    print(
+        f"device={DEVICE}, vocab={len(vocabulary)}, params="
+        + f"{sum(parameter.numel() for parameter in model.parameters()):,}, "
+        + f"train_tokens={len(train_ids):,}"
+    )
+    print(f"step=0 train_loss={initial_train_loss:.4f} val_loss={initial_val_loss:.4f}")
+    training_started = time.perf_counter()
+    interval_losses: list[float] = []
+    for step in range(1, steps + 1):
+        _ = model.train()
+        inputs, targets = make_batch(train_stream, batch_size, batch_generator)
+        logits = cast(torch.Tensor, model(inputs))
+        loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), targets.reshape(-1))
+        optimizer.zero_grad(set_to_none=True)
+        backward = cast(Callable[[], None], loss.backward)
+        backward()
+        optimizer_step = cast(Callable[[], None], optimizer.step)
+        optimizer_step()
+        interval_losses.append(float(loss.item()))
+
+        if step % log_interval == 0 or step == steps:
+            train_loss = sum(interval_losses) / len(interval_losses)
+            val_loss = evaluate_loss(model, val_inputs, val_targets)
+            curve.append({"step": step, "train_loss": train_loss, "val_loss": val_loss})
+            interval_losses = []
+            print(f"step={step} train_loss={train_loss:.4f} val_loss={val_loss:.4f}")
+        if step in sample_steps:
+            generated = generate(
+                model,
+                prompt_ids,
+                SAMPLE_NEW_TOKENS,
+                temperature=SAMPLE_TEMPERATURE,
+                seed=SEED + step,
+            )
+            samples.append(
+                {
+                    "step": step,
+                    "text": decode_tokens([*prompt_ids, *generated], vocabulary),
+                }
+            )
+    train_minutes = (time.perf_counter() - training_started) / 60
+
+    config: TinyConfig = {
+        "vocab_size": len(vocabulary),
+        "d_model": D_MODEL,
+        "n_layers": N_LAYERS,
+        "n_heads": N_HEADS,
+        "d_ff": D_FF,
+        "context": CONTEXT,
+        "n_params": sum(parameter.numel() for parameter in model.parameters()),
+        "steps": steps,
+        "batch": batch_size,
+        "lr": LEARNING_RATE,
+        "seed": SEED,
+        "train_tokens": len(train_ids),
+        "val_tokens": len(val_ids),
+        "bpe_merges": bpe_merges,
+        "train_minutes": train_minutes,
+        "device": DEVICE,
+    }
+    write_json(ARTIFACTS / "tiny_config.json", config)
+    with (ARTIFACTS / "train_curve.csv").open(
+        "w", encoding="utf-8", newline=""
+    ) as file:
+        writer = csv.writer(file)
+        writer.writerow(["step", "train_loss", "val_loss"])
+        for row in curve:
+            writer.writerow(
+                [
+                    row["step"],
+                    f"{row['train_loss']:.4f}",
+                    f"{row['val_loss']:.4f}",
+                ]
+            )
+    samples_artifact: SamplesArtifact = {
+        "prompt": PROMPT,
+        "temperature": SAMPLE_TEMPERATURE,
+        "samples": samples,
+    }
+    write_json(ARTIFACTS / "samples.json", samples_artifact)
+
+    runs: list[GenerationRun] = []
+    modes = [
+        ("greedy", 0.0, None),
+        ("t0.7", 0.7, None),
+        ("t1.5", 1.5, None),
+        ("top_p0.9", 1.0, 0.9),
+    ]
+    for index, (name, temperature, top_p) in enumerate(modes):
+        generated = generate(
+            model,
+            prompt_ids,
+            generation_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            seed=SEED + index,
+        )
+        run: GenerationRun = {
+            "name": name,
+            "temperature": temperature,
+            "top_p": top_p,
+            "text": decode_tokens(generated, vocabulary),
+            "ids": generated,
+            "n_tokens": len(generated),
+        }
+        if name == "greedy":
+            run["loop_start"] = first_repeat(generated)
+        runs.append(run)
+    generation_artifact: GenerationArtifact = {
+        "model": "tiny",
+        "prompt": PROMPT,
+        "max_new_tokens": generation_tokens,
+        "runs": runs,
+    }
+    write_json(ARTIFACTS / "generation.json", generation_artifact)
+
+    eval_words = val_words[:eval_word_count]
+    bigram = BigramLanguageModel(train_words)
+    bigram_count, bigram_total = bigram.nats(eval_words)
+    eval_ids = encode_words(eval_words, tokenized_words, token_to_id)
+    tiny_count, tiny_total = tiny_nats(model, eval_ids)
+    bigram_metrics: BigramEvalMetrics = {
+        **metrics(bigram_count, bigram_total, len(eval_words)),
+        "alpha": BIGRAM_ALPHA,
+    }
+    evaluation: EvalArtifact = {
+        "words": len(eval_words),
+        "bigram": bigram_metrics,
+        "tiny": metrics(tiny_count, tiny_total, len(eval_words)),
+    }
+    write_json(ARTIFACTS / "eval.json", evaluation)
+    print(f"train_minutes={train_minutes:.2f}")
+    print(f"bigram_nats={evaluation['bigram']['nats_per_word']:.4f}")
+    print(f"tiny_nats={evaluation['tiny']['nats_per_word']:.4f}")
 
 
 if __name__ == "__main__":
